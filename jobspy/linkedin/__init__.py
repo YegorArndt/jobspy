@@ -122,7 +122,7 @@ class LinkedIn(Scraper):
                     timeout=10,
                 )
                 if response.status_code == 429:
-                    raise RateLimitedException("LinkedIn asks for a pause")
+                    raise RateLimitedException("LinkedIn answered 429")
                 if response.status_code not in range(200, 400):
                     raise LinkedInException(f"LinkedIn answered {response.status_code}")
             except Exception:
@@ -154,8 +154,11 @@ class LinkedIn(Scraper):
                             job_list.append(job_post)
                         if not continue_search():
                             break
-                    except Exception as e:
-                        raise LinkedInException(str(e))
+                    except Exception:
+                        log.exception("couldn't read ad %s", job_id)
+
+            if not job_list:
+                raise LinkedInException("None of LinkedIn's ads could be read")
 
             if continue_search():
                 time.sleep(random.uniform(self.delay, self.delay + self.band_delay))

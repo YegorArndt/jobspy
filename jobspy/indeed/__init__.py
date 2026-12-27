@@ -97,8 +97,8 @@ class Indeed(Scraper):
         """
         filters = self._build_filters()
         # As JSON strings, so nothing typed can end the string it stands in.
-        search_term = json.dumps(self.scraper_input.search_term or "")
-        location = json.dumps(self.scraper_input.location or "")
+        search_term = json.dumps(self.scraper_input.search_term)
+        location = json.dumps(self.scraper_input.location)
         query = job_search_query.format(
             what=(f"what: {search_term}" if self.scraper_input.search_term else ""),
             location=(
@@ -124,7 +124,7 @@ class Indeed(Scraper):
         )
         if not response.ok:
             if response.status_code == 429:
-                raise RateLimitedException("Indeed asks for a pause")
+                raise RateLimitedException("Indeed answered 429")
             raise IndeedException(f"Indeed answered {response.status_code}")
         data = response.json()
         jobs = data["data"]["jobSearch"]["results"]

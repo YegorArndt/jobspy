@@ -2,15 +2,16 @@ from __future__ import annotations
 
 import logging
 import os
+import random
 import secrets
 from concurrent.futures import ThreadPoolExecutor
-from typing import Annotated, Literal
+from typing import Annotated, Literal, TypedDict, get_args
 
 import numpy as np
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from jobspy import scrape_jobs
 from jobspy.exception import RateLimitedException
 from jobspy.model import Country
@@ -25,9 +26,9 @@ log = logging.getLogger("jobspy_service")
 load_dotenv()
 
 # Every search costs proxy traffic, so without a key the service doesn't start.
-API_KEY = os.environ["JOBSPY_API_KEY"]
+API_KEY = os.getenv("JOBSPY_API_KEY")
 if not API_KEY:
-    raise RuntimeError("JOBSPY_API_KEY is empty")
+    raise RuntimeError("JOBSPY_API_KEY is not set")
 
 DECODO_USER = os.getenv("DECODO_USER")
 DECODO_PASS = os.getenv("DECODO_PASS")
@@ -41,7 +42,10 @@ HAS_PROXIES = bool(DECODO_USER and DECODO_PASS)
 # Only boards whose scraper raises when it gets no answer: the others return no jobs.
 Board = Literal["indeed", "linkedin"]
 
-BoardStatus = Literal["answered", "limited", "failed"]
+
+class BoardAnswer(TypedDict):
+    status: Literal["answered", "rate-limited", "failed"]
+    jobs: list[dict]
 
 
 def _build_proxies(country: Country) -> list[str] | None:
@@ -50,12 +54,14 @@ def _build_proxies(country: Country) -> list[str] | None:
         return None
     _, country_code = country.indeed_domain_value
     user = f"user-{DECODO_USER}-country-{country_code.lower()}"
+    ports = range(
+        DECODO_STICKY_PORT_START,
+        DECODO_STICKY_PORT_START + DECODO_STICKY_PORT_COUNT,
+    )
+    # A scraper starts at the first one: in a fixed order every search would leave through it.
     return [
         f"http://{user}:{DECODO_PASS}@{DECODO_HOST}:{port}"
-        for port in range(
-            DECODO_STICKY_PORT_START,
-            DECODO_STICKY_PORT_START + DECODO_STICKY_PORT_COUNT,
-        )
+        for port in random.sample(ports, len(ports))
     ]
 
 
@@ -77,12 +83,15 @@ class SearchRequest(BaseModel):
     distance: int | None = 50
     is_remote: bool = False
     easy_apply: bool | None = None
-    job_type: str | None = None
-    results_wanted: int = 15
-    country_indeed: str = "usa"
+    job_type: (
+        Literal["fulltime", "parttime", "contract", "temporary", "internship"] | None
+    ) = None
+    # LinkedIn waits up to 7 seconds between pages of 10.
+    results_wanted: int = Field(15, ge=1, le=100)
+    country: str = "usa"
     hours_old: int | None = None
-    description_format: str = "markdown"
-    site_name: set[Board] = {"indeed", "linkedin"}
+    description_format: Literal["markdown", "html", "plain"] = "markdown"
+    boards: set[Board] = set(get_args(Board))
     proxies: list[str] | str | None = None
 
 
@@ -93,7 +102,7 @@ def health():
 
 def _search_board(
     board: Board, req: SearchRequest, proxies: list[str] | str | None
-) -> tuple[BoardStatus, list[dict]]:
+) -> BoardAnswer:
     try:
         df = scrape_jobs(
             site_name=[board],
@@ -104,42 +113,39 @@ def _search_board(
             easy_apply=req.easy_apply,
             job_type=req.job_type,
             results_wanted=req.results_wanted,
-            country_indeed=req.country_indeed,
+            country_indeed=req.country,
             hours_old=req.hours_old,
             description_format=req.description_format,
             proxies=proxies,
         )
     except RateLimitedException:
-        log.warning("%s asks for a pause", board)
-        return "limited", []
+        log.warning("%s: rate-limited", board)
+        return {"status": "rate-limited", "jobs": []}
     except Exception:
         log.exception("%s failed", board)
-        return "failed", []
+        return {"status": "failed", "jobs": []}
 
     log.info("%s: %d jobs", board, len(df))
-    return "answered", df.replace({np.nan: None}).to_dict(orient="records")
+    jobs = df.replace({np.nan: None}).to_dict(orient="records")
+    return {"status": "answered", "jobs": jobs}
 
 
 @app.post("/search", dependencies=[Depends(_require_key)])
 def search(req: SearchRequest):
     log.info("/search input: %s", req.model_dump(mode="json", exclude_none=True, exclude={"proxies"}))
     try:
-        country = Country.from_string(req.country_indeed)
+        country = Country.from_string(req.country)
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     if country in (Country.US_CANADA, Country.WORLDWIDE):
         raise HTTPException(status_code=422, detail="Not a single country")
 
     proxies = req.proxies or _build_proxies(country)
-    boards = sorted(req.site_name)
+    boards = sorted(req.boards)
 
     # Each board on its own, so one that fails doesn't take the others' jobs with it.
     with ThreadPoolExecutor() as executor:
-        results = list(
-            executor.map(lambda board: _search_board(board, req, proxies), boards)
+        answers = executor.map(
+            lambda board: _search_board(board, req, proxies), boards
         )
-
-    return {
-        "jobs": [job for _, jobs in results for job in jobs],
-        "boards": {board: status for board, (status, _) in zip(boards, results)},
-    }
+        return {"boards": dict(zip(boards, answers))}

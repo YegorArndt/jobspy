@@ -37,18 +37,6 @@ job_search_query = """
                 }}
             }}
             compensation {{
-                estimated {{
-                currencyCode
-                baseSalary {{
-                    unitOfWork
-                    range {{
-                    ... on Range {{
-                        min
-                        max
-                    }}
-                    }}
-                }}
-                }}
                 baseSalary {{
                 unitOfWork
                 range {{

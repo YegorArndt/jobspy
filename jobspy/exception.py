@@ -46,4 +46,4 @@ class BDJobsException(Exception):
 
 
 class RateLimitedException(Exception):
-    """The board asks for a pause: too many searches from here."""
+    pass
