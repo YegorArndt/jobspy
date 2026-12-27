@@ -120,7 +120,7 @@ class Country(Enum):
     SAUDIARABIA = ("saudi arabia", "sa")
     SINGAPORE = ("singapore", "sg", "sg")
     SLOVAKIA = ("slovakia", "sk")
-    SLOVENIA = ("slovenia", "sl")
+    SLOVENIA = ("slovenia", "si")
     SOUTHAFRICA = ("south africa", "za")
     SOUTHKOREA = ("south korea", "kr")
     SPAIN = ("spain", "es", "es")

@@ -19,7 +19,8 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
 )
-log = logging.getLogger("JobSpy:api")
+# Not `JobSpy:…`: scrape_jobs silences every logger with that name.
+log = logging.getLogger("jobspy_service")
 
 load_dotenv()
 
@@ -37,7 +38,8 @@ DECODO_STICKY_PORT_COUNT = int(os.getenv("DECODO_STICKY_PORT_COUNT", "10"))
 
 HAS_PROXIES = bool(DECODO_USER and DECODO_PASS)
 
-DEFAULT_BOARDS = ["indeed", "linkedin", "glassdoor", "google", "zip_recruiter"]
+# Only boards whose scraper raises when it gets no answer: the others return no jobs.
+Board = Literal["indeed", "linkedin"]
 
 BoardStatus = Literal["answered", "limited", "failed"]
 
@@ -80,7 +82,7 @@ class SearchRequest(BaseModel):
     country_indeed: str = "usa"
     hours_old: int | None = None
     description_format: str = "markdown"
-    site_name: list[str] | None = None
+    site_name: set[Board] = {"indeed", "linkedin"}
     proxies: list[str] | str | None = None
 
 
@@ -90,7 +92,7 @@ def health():
 
 
 def _search_board(
-    board: str, req: SearchRequest, proxies: list[str] | str | None
+    board: Board, req: SearchRequest, proxies: list[str] | str | None
 ) -> tuple[BoardStatus, list[dict]]:
     try:
         df = scrape_jobs(
@@ -120,14 +122,16 @@ def _search_board(
 
 @app.post("/search", dependencies=[Depends(_require_key)])
 def search(req: SearchRequest):
-    log.info("/search input: %s", req.model_dump(exclude_none=True, exclude={"proxies"}))
+    log.info("/search input: %s", req.model_dump(mode="json", exclude_none=True, exclude={"proxies"}))
     try:
         country = Country.from_string(req.country_indeed)
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
+    if country in (Country.US_CANADA, Country.WORLDWIDE):
+        raise HTTPException(status_code=422, detail="Not a single country")
 
     proxies = req.proxies or _build_proxies(country)
-    boards = req.site_name or DEFAULT_BOARDS
+    boards = sorted(req.site_name)
 
     # Each board on its own, so one that fails doesn't take the others' jobs with it.
     with ThreadPoolExecutor() as executor:

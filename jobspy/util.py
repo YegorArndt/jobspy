@@ -68,6 +68,8 @@ class RequestsRotating(RotatingProxySession, requests.Session):
                 status=3,
                 status_forcelist=[500, 502, 503, 504, 429],
                 backoff_factor=delay,
+                # The last answer comes back, so a scraper can tell a 429 from an outage.
+                raise_on_status=False,
             )
             adapter = HTTPAdapter(max_retries=retries)
             self.mount("http://", adapter)
