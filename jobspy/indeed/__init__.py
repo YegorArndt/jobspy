@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 import math
 from datetime import datetime
 from typing import Tuple
 
+from jobspy.exception import IndeedException, RateLimitedException
 from jobspy.indeed.constant import job_search_query, api_headers
 from jobspy.indeed.util import is_job_remote, get_compensation, get_job_type
 from jobspy.model import (
@@ -67,7 +69,14 @@ class Indeed(Scraper):
             log.info(
                 f"search page: {page} / {math.ceil(scraper_input.results_wanted / self.jobs_per_page)}"
             )
-            jobs, cursor = self._scrape_page(cursor)
+            try:
+                jobs, cursor = self._scrape_page(cursor)
+            except Exception:
+                # Later pages may fail: what the earlier ones brought still counts.
+                if not job_list:
+                    raise
+                log.exception("stopped at page %d", page)
+                break
             if not jobs:
                 log.info(f"found no jobs on page: {page}")
                 break
@@ -86,18 +95,14 @@ class Indeed(Scraper):
         :param cursor:
         :return: jobs found on page, next page cursor
         """
-        jobs = []
-        new_cursor = None
         filters = self._build_filters()
-        search_term = (
-            self.scraper_input.search_term.replace('"', '\\"')
-            if self.scraper_input.search_term
-            else ""
-        )
+        # As JSON strings, so nothing typed can end the string it stands in.
+        search_term = json.dumps(self.scraper_input.search_term or "")
+        location = json.dumps(self.scraper_input.location or "")
         query = job_search_query.format(
-            what=(f'what: "{search_term}"' if search_term else ""),
+            what=(f"what: {search_term}" if self.scraper_input.search_term else ""),
             location=(
-                f'location: {{where: "{self.scraper_input.location}", radius: {self.scraper_input.distance}, radiusUnit: MILES}}'
+                f'location: {{where: {location}, radius: {self.scraper_input.distance}, radiusUnit: MILES}}'
                 if self.scraper_input.location
                 else ""
             ),
@@ -118,10 +123,9 @@ class Indeed(Scraper):
             verify=False,
         )
         if not response.ok:
-            log.info(
-                f"responded with status code: {response.status_code} (submit GitHub issue if this appears to be a bug)"
-            )
-            return jobs, new_cursor
+            if response.status_code == 429:
+                raise RateLimitedException("Indeed asks for a pause")
+            raise IndeedException(f"Indeed answered {response.status_code}")
         data = response.json()
         jobs = data["data"]["jobSearch"]["results"]
         new_cursor = data["data"]["jobSearch"]["pageInfo"]["nextCursor"]

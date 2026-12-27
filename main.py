@@ -2,11 +2,18 @@ from __future__ import annotations
 
 import logging
 import os
+import secrets
+from concurrent.futures import ThreadPoolExecutor
+from typing import Annotated, Literal
 
+import numpy as np
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 from jobspy import scrape_jobs
+from jobspy.exception import RateLimitedException
+from jobspy.model import Country
 
 logging.basicConfig(
     level=logging.INFO,
@@ -16,22 +23,31 @@ log = logging.getLogger("JobSpy:api")
 
 load_dotenv()
 
+# Every search costs proxy traffic, so without a key the service doesn't start.
+API_KEY = os.environ["JOBSPY_API_KEY"]
+if not API_KEY:
+    raise RuntimeError("JOBSPY_API_KEY is empty")
+
 DECODO_USER = os.getenv("DECODO_USER")
 DECODO_PASS = os.getenv("DECODO_PASS")
 DECODO_HOST = os.getenv("DECODO_HOST", "gate.decodo.com")
-DECODO_COUNTRY = os.getenv("DECODO_COUNTRY", "us").strip().lower()
 DECODO_STICKY_PORT_START = int(os.getenv("DECODO_STICKY_PORT_START", "10001"))
 DECODO_STICKY_PORT_COUNT = int(os.getenv("DECODO_STICKY_PORT_COUNT", "10"))
 
 
-def _build_default_proxies() -> list[str] | None:
-    if not (DECODO_USER and DECODO_PASS):
+HAS_PROXIES = bool(DECODO_USER and DECODO_PASS)
+
+DEFAULT_BOARDS = ["indeed", "linkedin", "glassdoor", "google", "zip_recruiter"]
+
+BoardStatus = Literal["answered", "limited", "failed"]
+
+
+def _build_proxies(country: Country) -> list[str] | None:
+    """Exits in the country searched: a board answers a visitor from elsewhere differently."""
+    if not HAS_PROXIES:
         return None
-    user = (
-        f"user-{DECODO_USER}-country-{DECODO_COUNTRY}"
-        if DECODO_COUNTRY
-        else DECODO_USER
-    )
+    _, country_code = country.indeed_domain_value
+    user = f"user-{DECODO_USER}-country-{country_code.lower()}"
     return [
         f"http://{user}:{DECODO_PASS}@{DECODO_HOST}:{port}"
         for port in range(
@@ -41,7 +57,14 @@ def _build_default_proxies() -> list[str] | None:
     ]
 
 
-DEFAULT_PROXIES = _build_default_proxies()
+def _require_key(
+    credentials: Annotated[HTTPAuthorizationCredentials, Depends(HTTPBearer())],
+) -> None:
+    if not secrets.compare_digest(
+        credentials.credentials.encode(), API_KEY.encode()
+    ):
+        raise HTTPException(status_code=401, detail="Wrong key")
+
 
 app = FastAPI(title="JobSpy API", version="1.0.0")
 
@@ -63,21 +86,15 @@ class SearchRequest(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "proxy_pool": len(DEFAULT_PROXIES) if DEFAULT_PROXIES else 0}
+    return {"status": "ok", "proxy_pool": DECODO_STICKY_PORT_COUNT if HAS_PROXIES else 0}
 
 
-@app.post("/search")
-def search(req: SearchRequest):
-    log.info("/search input: %s", req.model_dump(exclude_none=True))
-    log.info(
-        "/search using proxies: %s",
-        "caller-supplied"
-        if req.proxies
-        else f"default pool ({len(DEFAULT_PROXIES) if DEFAULT_PROXIES else 0} endpoints)",
-    )
+def _search_board(
+    board: str, req: SearchRequest, proxies: list[str] | str | None
+) -> tuple[BoardStatus, list[dict]]:
     try:
         df = scrape_jobs(
-            site_name=req.site_name or ["indeed", "linkedin", "glassdoor", "google", "zip_recruiter"],
+            site_name=[board],
             search_term=req.search_term,
             location=req.location,
             distance=req.distance,
@@ -88,17 +105,37 @@ def search(req: SearchRequest):
             country_indeed=req.country_indeed,
             hours_old=req.hours_old,
             description_format=req.description_format,
-            proxies=req.proxies or DEFAULT_PROXIES,
+            proxies=proxies,
+        )
+    except RateLimitedException:
+        log.warning("%s asks for a pause", board)
+        return "limited", []
+    except Exception:
+        log.exception("%s failed", board)
+        return "failed", []
+
+    log.info("%s: %d jobs", board, len(df))
+    return "answered", df.replace({np.nan: None}).to_dict(orient="records")
+
+
+@app.post("/search", dependencies=[Depends(_require_key)])
+def search(req: SearchRequest):
+    log.info("/search input: %s", req.model_dump(exclude_none=True, exclude={"proxies"}))
+    try:
+        country = Country.from_string(req.country_indeed)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+    proxies = req.proxies or _build_proxies(country)
+    boards = req.site_name or DEFAULT_BOARDS
+
+    # Each board on its own, so one that fails doesn't take the others' jobs with it.
+    with ThreadPoolExecutor() as executor:
+        results = list(
+            executor.map(lambda board: _search_board(board, req, proxies), boards)
         )
 
-        if df.empty:
-            log.info("/search result: 0 jobs")
-            return {"jobs": []}
-
-        import numpy as np
-        df = df.replace({np.nan: None})
-        log.info("/search result: %d jobs", len(df))
-        return {"jobs": df.to_dict(orient="records")}
-
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    return {
+        "jobs": [job for _, jobs in results for job in jobs],
+        "boards": {board: status for board, (status, _) in zip(boards, results)},
+    }

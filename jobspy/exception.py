@@ -43,3 +43,7 @@ class NaukriException(Exception):
 class BDJobsException(Exception):
     def __init__(self, message=None):
         super().__init__(message or "An error occurred with BDJobs")
+
+
+class RateLimitedException(Exception):
+    """The board asks for a pause: too many searches from here."""

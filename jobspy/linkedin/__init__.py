@@ -11,7 +11,7 @@ import regex as re
 from bs4 import BeautifulSoup
 from bs4.element import Tag
 
-from jobspy.exception import LinkedInException
+from jobspy.exception import LinkedInException, RateLimitedException
 from jobspy.linkedin.constant import headers
 from jobspy.linkedin.util import (
     is_job_remote,
@@ -121,21 +121,15 @@ class LinkedIn(Scraper):
                     params=params,
                     timeout=10,
                 )
+                if response.status_code == 429:
+                    raise RateLimitedException("LinkedIn asks for a pause")
                 if response.status_code not in range(200, 400):
-                    if response.status_code == 429:
-                        err = (
-                            f"429 Response - Blocked by LinkedIn for too many requests"
-                        )
-                    else:
-                        err = f"LinkedIn response status code {response.status_code}"
-                        err += f" - {response.text}"
-                    log.error(err)
-                    return JobResponse(jobs=job_list)
-            except Exception as e:
-                if "Proxy responded with" in str(e):
-                    log.error(f"LinkedIn: Bad proxy")
-                else:
-                    log.error(f"LinkedIn: {str(e)}")
+                    raise LinkedInException(f"LinkedIn answered {response.status_code}")
+            except Exception:
+                # Later pages may fail: what the earlier ones brought still counts.
+                if not job_list:
+                    raise
+                log.exception("stopped at page %d", request_count)
                 return JobResponse(jobs=job_list)
 
             soup = BeautifulSoup(response.text, "html.parser")
